@@ -10,18 +10,20 @@ from backend.app.core.database import SessionLocal
 from backend.app.services.application_service import (
     count_applications,
     get_application_documents,
+    search_applications,
 )
 from backend.app.models.document import Document
+
 
 router = APIRouter(
     prefix="/api/chat",
     tags=["Chat"]
 )
 
+
 def handle_application_document_question(question: str):
     normalized = question.lower().strip()
 
-    # Detect application number, e.g. APP-1001.
     match = re.search(
         r"\b(APP[-_]?\d+)\b",
         question,
@@ -31,7 +33,6 @@ def handle_application_document_question(question: str):
     if not match:
         return None
 
-    # Only handle questions asking for documents.
     asks_documents = bool(
         re.search(r"\b(documents?|files?)\b", normalized)
     )
@@ -61,21 +62,114 @@ def handle_application_document_question(question: str):
                 f"{application_number}."
             )
 
-        document_names = [
-            document["file_name"]
-            for document in documents
-        ]
-
         document_list = "\n".join(
-            f"{index}. {name}"
-            for index, name in enumerate(document_names, start=1)
+            f"{index}. {document['file_name']}"
+            for index, document in enumerate(documents, start=1)
         )
 
         return (
             f"Application: {application_number}\n"
             f"Applicant: {result.get('applicant_name', 'N/A')}\n"
-            f"Total documents: {len(document_names)}\n\n"
+            f"Total documents: {len(documents)}\n\n"
             f"Documents:\n{document_list}"
+        )
+
+    finally:
+        db.close()
+
+
+def handle_application_status_search(question: str):
+    normalized = question.lower().strip()
+
+    search_keywords = [
+        "list",
+        "show",
+        "find",
+        "search",
+        "display"
+    ]
+
+    if not any(keyword in normalized for keyword in search_keywords):
+        return None
+
+    if not re.search(r"\bapplications?\b", normalized):
+        return None
+
+    statuses = [
+        "Under Review",
+        "Pending",
+        "Approved",
+        "Rejected"
+    ]
+
+    matched_status = next(
+        (
+            status for status in statuses
+            if re.search(
+                rf"\b{re.escape(status.lower())}\b",
+                normalized
+            )
+        ),
+        None
+    )
+
+    if not matched_status:
+        return None
+
+    # Extract applicant name when the question specifies one.
+    name_match = re.search(
+        r"\b(?:belonging to|for)\s+(.+?)(?:\s*[?.!]|$)",
+        normalized
+    )
+
+    applicant_name = None
+
+    if name_match:
+        applicant_name = name_match.group(1).strip()
+
+        # Remove status words if they appear in the captured phrase.
+        for status in statuses:
+            applicant_name = re.sub(
+                rf"\b{re.escape(status.lower())}\b",
+                "",
+                applicant_name
+            ).strip()
+
+        applicant_name = applicant_name or None
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search=applicant_name,
+            status=matched_status
+        )
+
+        if not applications:
+            return (
+                f"No {matched_status.lower()} applications found"
+                + (
+                    f" for {applicant_name}."
+                    if applicant_name else "."
+                )
+            )
+
+        application_list = "\n\n".join(
+            (
+                f"{index}. Application Number: {app['application_number']}\n"
+                f"   Applicant Name: {app['applicant_name']}\n"
+                f"   Status: {app['status']}\n"
+                f"   Description: {app.get('description') or 'N/A'}"
+            )
+            for index, app in enumerate(applications, start=1)
+        )
+
+        return (
+            f"Found {len(applications)} "
+            f"{matched_status.lower()} applications:\n\n"
+            f"{application_list}"
         )
 
     finally:
@@ -95,7 +189,6 @@ def handle_count_question(question: str):
     if not any(keyword in normalized for keyword in count_keywords):
         return None
 
-    # Do not intercept questions about a specific application.
     if re.search(r"\b(app[-_]?\d+|application number)\b", normalized):
         return None
 
@@ -179,7 +272,7 @@ def handle_count_question(question: str):
 def chat(request: ChatRequest):
 
     try:
-        # 1. Handle application-specific document questions.
+        # 1. Application-specific document retrieval.
         document_answer = handle_application_document_question(
             request.question
         )
@@ -187,13 +280,21 @@ def chat(request: ChatRequest):
         if document_answer is not None:
             return ChatResponse(answer=document_answer)
 
-        # 2. Handle database count questions.
+        # 2. Application search by status.
+        search_answer = handle_application_status_search(
+            request.question
+        )
+
+        if search_answer is not None:
+            return ChatResponse(answer=search_answer)
+
+        # 3. Database count questions.
         count_answer = handle_count_question(request.question)
 
         if count_answer is not None:
             return ChatResponse(answer=count_answer)
 
-        # 3. Handle all other questions through LangGraph.
+        # 4. All other questions go through LangGraph.
         result = agent_graph.invoke({
             "messages": [
                 HumanMessage(content=request.question)
