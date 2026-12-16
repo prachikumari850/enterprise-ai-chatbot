@@ -10,6 +10,7 @@ from backend.app.core.database import SessionLocal
 from backend.app.services.application_service import (
     count_applications,
     get_application_documents,
+    get_application_by_number,
     search_applications,
 )
 from backend.app.models.document import Document
@@ -45,32 +46,51 @@ def handle_application_document_question(question: str):
     db = SessionLocal()
 
     try:
-        result = get_application_documents(
+        # Retrieve complete application details.
+        application = get_application_by_number(
             db=db,
             tenant_id=1,
             application_number=application_number,
         )
 
-        if not result:
+        if not application:
             return f"No application found with number {application_number}."
 
-        documents = result.get("documents", [])
-
-        if not documents:
-            return (
-                f"No documents are available for application "
-                f"{application_number}."
-            )
-
-        document_list = "\n".join(
-            f"{index}. {document['file_name']}"
-            for index, document in enumerate(documents, start=1)
+        # Retrieve documents belonging to this application.
+        document_result = get_application_documents(
+            db=db,
+            tenant_id=1,
+            application_number=application_number,
         )
 
+        documents = (
+            document_result.get("documents", [])
+            if document_result else []
+        )
+
+        # Application details.
+        application_details = (
+            f"Application Number: {application_number}\n"
+            f"Applicant Name: {application.get('applicant_name', 'N/A')}\n"
+            f"Status: {application.get('status', 'N/A')}\n"
+            f"Description: {application.get('description') or 'N/A'}\n"
+            f"Created At: {application.get('created_at', 'N/A')}\n"
+            f"Updated At: {application.get('updated_at', 'N/A')}"
+        )
+
+        # Application-specific document list.
+        if documents:
+            document_list = "\n".join(
+                f"{index}. {document['file_name']}"
+                for index, document in enumerate(documents, start=1)
+            )
+        else:
+            document_list = "No documents are available."
+
         return (
-            f"Application: {application_number}\n"
-            f"Applicant: {result.get('applicant_name', 'N/A')}\n"
-            f"Total documents: {len(documents)}\n\n"
+            f"Complete Application Details\n\n"
+            f"{application_details}\n\n"
+            f"Total Documents: {len(documents)}\n"
             f"Documents:\n{document_list}"
         )
 
@@ -82,14 +102,16 @@ def handle_application_status_search(question: str):
     normalized = question.lower().strip()
 
     search_keywords = [
-        "list",
-        "show",
-        "find",
-        "search",
-        "display"
+        "list", "show", "find", "search",
+        "display", "group", "breakdown"
     ]
 
-    if not any(keyword in normalized for keyword in search_keywords):
+    count_keywords = ["how many", "count", "number of"]
+
+    asks_search = any(keyword in normalized for keyword in search_keywords)
+    asks_count = any(keyword in normalized for keyword in count_keywords)
+
+    if not asks_search and not asks_count:
         return None
 
     if not re.search(r"\bapplications?\b", normalized):
@@ -102,75 +124,118 @@ def handle_application_status_search(question: str):
         "Rejected"
     ]
 
-    matched_status = next(
-        (
-            status for status in statuses
-            if re.search(
-                rf"\b{re.escape(status.lower())}\b",
-                normalized
-            )
-        ),
-        None
+    # Detect requests covering every application status.
+    asks_all_statuses = bool(
+        re.search(
+            r"\b(all|each|every)\s+statuses\b"
+            r"|\bacross\s+all\s+statuses\b"
+            r"|\b(grouped|group)\s+by\s+status\b"
+            r"|\bstatus\s+breakdown\b",
+            normalized
+        )
     )
 
-    if not matched_status:
-        return None
+    # Identify explicitly requested statuses.
+    matched_statuses = [
+        status
+        for status in statuses
+        if re.search(
+            rf"\b{re.escape(status.lower())}\b",
+            normalized
+        )
+    ]
 
-    # Extract applicant name when the question specifies one.
-    name_match = re.search(
-        r"\b(?:belonging to|for)\s+(.+?)(?:\s*[?.!]|$)",
-        normalized
-    )
+    if asks_all_statuses:
+        matched_statuses = statuses
 
+    # Extract applicant name.
     applicant_name = None
 
-    if name_match:
-        applicant_name = name_match.group(1).strip()
+    name_patterns = [
+        r"\bbelong(?:ing)?\s+to\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
+        r"\bsubmitted\s+by\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
+        r"\bapplications?\s+for\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
+    ]
 
-        # Remove status words if they appear in the captured phrase.
-        for status in statuses:
-            applicant_name = re.sub(
-                rf"\b{re.escape(status.lower())}\b",
-                "",
-                applicant_name
-            ).strip()
+    for pattern in name_patterns:
+        name_match = re.search(pattern, normalized)
 
-        applicant_name = applicant_name or None
+        if name_match:
+            candidate = name_match.group(1).strip()
+
+            # Remove status words accidentally captured in the name.
+            for status in statuses:
+                candidate = re.sub(
+                    rf"\b{re.escape(status.lower())}\b",
+                    "",
+                    candidate
+                ).strip()
+
+            if candidate:
+                applicant_name = candidate
+                break
+
+    # Do not intercept unrelated questions.
+    if not matched_statuses and not applicant_name:
+        return None
 
     db = SessionLocal()
 
     try:
-        applications = search_applications(
-            db=db,
-            tenant_id=1,
-            search=applicant_name,
-            status=matched_status
+        response_parts = []
+        grand_total = 0
+
+        statuses_to_search = (
+            statuses
+            if asks_all_statuses
+            else matched_statuses
+            if matched_statuses
+            else [None]
         )
 
-        if not applications:
-            return (
-                f"No {matched_status.lower()} applications found"
-                + (
-                    f" for {applicant_name}."
-                    if applicant_name else "."
+        for status in statuses_to_search:
+
+            applications = search_applications(
+                db=db,
+                tenant_id=1,
+                search=applicant_name or "",
+                status=status or ""
+            )
+
+            total = len(applications)
+            grand_total += total
+
+            if status:
+                section = [
+                    f"Total {status.lower()} applications: {total}"
+                ]
+            else:
+                section = [
+                    f"Total matching applications: {total}"
+                ]
+
+            # Include application records only for listing/search requests.
+            if asks_search and applications:
+                application_list = "\n".join(
+                    (
+                        f"{index}. Application Number: {app['application_number']}\n"
+                        f"   Applicant Name: {app['applicant_name']}\n"
+                        f"   Status: {app['status']}\n"
+                        f"   Description: {app.get('description') or 'N/A'}"
+                    )
+                    for index, app in enumerate(applications, start=1)
                 )
+
+                section.append(application_list)
+
+            response_parts.append("\n".join(section))
+
+        if asks_all_statuses:
+            response_parts.append(
+                f"Grand total: {grand_total} applications."
             )
 
-        application_list = "\n\n".join(
-            (
-                f"{index}. Application Number: {app['application_number']}\n"
-                f"   Applicant Name: {app['applicant_name']}\n"
-                f"   Status: {app['status']}\n"
-                f"   Description: {app.get('description') or 'N/A'}"
-            )
-            for index, app in enumerate(applications, start=1)
-        )
-
-        return (
-            f"Found {len(applications)} "
-            f"{matched_status.lower()} applications:\n\n"
-            f"{application_list}"
-        )
+        return "\n\n".join(response_parts)
 
     finally:
         db.close()
