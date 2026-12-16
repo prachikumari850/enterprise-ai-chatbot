@@ -1,11 +1,24 @@
-import { Sparkles, User, Copy } from "lucide-react";
+import { useState } from "react";
+import {
+    Sparkles,
+    UserRound,
+    Copy,
+    Check,
+} from "lucide-react";
 
 function MessageBubble({ message }) {
     const isUser = message.role === "user";
+    const [copied, setCopied] = useState(false);
 
     const copyMessage = async () => {
         try {
             await navigator.clipboard.writeText(message.content);
+
+            setCopied(true);
+
+            window.setTimeout(() => {
+                setCopied(false);
+            }, 1600);
         } catch (error) {
             console.error("Unable to copy message:", error);
         }
@@ -13,7 +26,8 @@ function MessageBubble({ message }) {
 
     return (
         <article
-            className={`message-row ${isUser ? "message-user" : "message-assistant"}`}
+            className={`message-row ${isUser ? "message-user" : "message-assistant"
+                }`}
         >
             {!isUser && (
                 <div className="message-avatar assistant-avatar">
@@ -26,7 +40,10 @@ function MessageBubble({ message }) {
                     {isUser ? "You" : "inbuilt.ai"}
                 </div>
 
-                <div className={`message-content ${isUser ? "user-content" : "assistant-content"}`}>
+                <div
+                    className={`message-content ${isUser ? "user-content" : "assistant-content"
+                        }`}
+                >
                     {message.content}
                 </div>
 
@@ -38,15 +55,20 @@ function MessageBubble({ message }) {
                         aria-label="Copy response"
                         title="Copy response"
                     >
-                        <Copy size={14} />
-                        <span>Copy</span>
+                        {copied ? (
+                            <Check size={14} />
+                        ) : (
+                            <Copy size={14} />
+                        )}
+
+                        <span>{copied ? "Copied" : "Copy"}</span>
                     </button>
                 )}
             </div>
 
             {isUser && (
                 <div className="message-avatar user-avatar">
-                    <User size={17} />
+                    <UserRound size={17} />
                 </div>
             )}
         </article>

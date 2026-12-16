@@ -10,11 +10,9 @@ import {
     Mic,
     Globe,
     LoaderCircle,
-    User
 } from "lucide-react";
-import MessageBubble from "./chat/MessageBubble";
 
-const API_URL = "http://127.0.0.1:8000/api/chat/";
+import MessageBubble from "./chat/MessageBubble";
 
 const suggestions = [
     {
@@ -22,117 +20,100 @@ const suggestions = [
         description: "Find and review application records",
         question: "Show me all applications",
         icon: FileSearch,
-        color: "blue"
+        color: "blue",
     },
     {
         title: "Analyze application data",
         description: "Get insights and status summaries",
         question: "Give me a summary of application statuses",
         icon: ChartNoAxesCombined,
-        color: "purple"
+        color: "purple",
     },
     {
         title: "Find documents",
         description: "Retrieve documents by application",
         question: "Show me the documents for application APP-1001",
         icon: FileText,
-        color: "pink"
+        color: "pink",
     },
     {
         title: "Ask anything",
         description: "Get answers from your enterprise data",
         question: "How many applications are pending?",
         icon: Sparkles,
-        color: "green"
-    }
+        color: "green",
+    },
 ];
 
-function ChatWelcome() {
+function ChatWelcome({
+    conversation,
+    loading,
+    error,
+    onSend,
+    onNewChat,
+}) {
     const [question, setQuestion] = useState("");
-    const [messages, setMessages] = useState([]);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState("");
-    const [hasStarted, setHasStarted] = useState(false);
-
     const messagesEndRef = useRef(null);
+
+    const messages = conversation?.messages || [];
+    const hasStarted = messages.length > 0;
 
     useEffect(() => {
         messagesEndRef.current?.scrollIntoView({
-            behavior: "smooth"
+            behavior: "smooth",
+            block: "end",
         });
-    }, [messages, loading]);
+    }, [messages.length, loading, conversation?.id]);
 
-    const sendMessage = async (text = question) => {
-        const userQuestion = text.trim();
-
-        if (!userQuestion || loading) return;
-
-        setHasStarted(true);
+    useEffect(() => {
         setQuestion("");
-        setError("");
+    }, [conversation?.id]);
 
-        setMessages((previous) => [
-            ...previous,
-            { role: "user", content: userQuestion }
-        ]);
+    const handleSubmit = () => {
+        if (!question.trim() || loading) return;
 
-        setLoading(true);
-
-        try {
-            const response = await fetch(API_URL, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json"
-                },
-                body: JSON.stringify({
-                    question: userQuestion
-                })
-            });
-
-            if (!response.ok) {
-                throw new Error(`Server error: ${response.status}`);
-            }
-
-            const data = await response.json();
-
-            if (!data.answer) {
-                throw new Error("The server returned an empty response.");
-            }
-
-            setMessages((previous) => [
-                ...previous,
-                { role: "assistant", content: data.answer }
-            ]);
-        } catch (err) {
-            setError(
-                err.message === "Failed to fetch"
-                    ? "Cannot connect to the backend. Check that FastAPI is running."
-                    : err.message
-            );
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const startNewChat = () => {
-        setMessages([]);
+        onSend(question);
         setQuestion("");
-        setError("");
-        setHasStarted(false);
     };
 
     const handleKeyDown = (event) => {
         if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
-            sendMessage();
+            handleSubmit();
         }
     };
 
     return (
-        <section className={`chat-welcome ${hasStarted ? "chat-mode" : ""}`}>
-            <div className={`welcome-content ${hasStarted ? "conversation-layout" : ""}`}>
+        <section
+            className={`chat-welcome ${hasStarted ? "chat-mode" : "welcome-mode"
+                }`}
+        >
+            <div
+                className={`welcome-content ${hasStarted ? "conversation-layout" : ""
+                    }`}
+            >
+                {hasStarted ? (
+                    <div className="conversation-header">
+                        <div>
+                            <span className="conversation-title">
+                                {conversation?.title || "AI Chat"}
+                            </span>
 
-                {!hasStarted && (
+                            <span className="conversation-subtitle">
+                                Enterprise data · Demo Workspace
+                            </span>
+                        </div>
+
+                        <button
+                            type="button"
+                            className="new-conversation-button"
+                            onClick={onNewChat}
+                        >
+                            <Sparkles size={15} />
+                            New chat
+                        </button>
+                    </div>
+                ) : (
                     <>
                         <div className="welcome-badge">
                             <Sparkles size={14} />
@@ -153,30 +134,10 @@ function ChatWelcome() {
                 )}
 
                 {hasStarted && (
-                    <div className="conversation-header">
-                        <div>
-                            <span className="conversation-title">AI Chat</span>
-                            <span className="conversation-subtitle">
-                                Enterprise AI Assistant
-                            </span>
-                        </div>
-
-                        <button
-                            type="button"
-                            className="new-conversation-button"
-                            onClick={startNewChat}
-                        >
-                            <Sparkles size={15} />
-                            New chat
-                        </button>
-                    </div>
-                )}
-
-                {hasStarted && (
                     <div className="conversation-messages">
-                        {messages.map((message, index) => (
+                        {messages.map((message) => (
                             <MessageBubble
-                                key={index}
+                                key={message.id}
                                 message={message}
                             />
                         ))}
@@ -188,30 +149,41 @@ function ChatWelcome() {
                                 </div>
 
                                 <div className="message-body">
-                                    <div className="message-author">inbuilt.ai</div>
-                                    <div className="message-content assistant-content">
+                                    <div className="message-author">
+                                        inbuilt.ai
+                                    </div>
+
+                                    <div className="message-content assistant-content thinking-indicator">
                                         <LoaderCircle size={16} className="spin" />
-                                        {" "}Thinking...
+                                        Thinking…
                                     </div>
                                 </div>
                             </div>
                         )}
 
-                        {error && <div className="chat-error">{error}</div>}
+                        {error && (
+                            <div className="chat-error">{error}</div>
+                        )}
 
                         <div ref={messagesEndRef} />
                     </div>
                 )}
 
-                <div className="prompt-container">
+                <div
+                    className={`prompt-container ${hasStarted ? "composer-docked" : ""
+                        }`}
+                >
                     <textarea
                         className="welcome-prompt"
                         placeholder="Ask anything about your applications..."
-                        rows={3}
+                        rows={hasStarted ? 2 : 3}
                         value={question}
-                        onChange={(event) => setQuestion(event.target.value)}
+                        onChange={(event) =>
+                            setQuestion(event.target.value)
+                        }
                         onKeyDown={handleKeyDown}
                         disabled={loading}
+                        aria-label="Message inbuilt.ai"
                     />
 
                     <div className="prompt-toolbar">
@@ -219,14 +191,18 @@ function ChatWelcome() {
                             <button
                                 type="button"
                                 className="prompt-tool"
-                                aria-label="Attach file"
                                 disabled
                                 title="File upload will be added later"
+                                aria-label="Attach file"
                             >
                                 <Paperclip size={18} />
                             </button>
 
-                            <button type="button" className="prompt-tool">
+                            <button
+                                type="button"
+                                className="prompt-tool source-selector"
+                                title="Currently querying enterprise data"
+                            >
                                 <Globe size={18} />
                                 <span>Enterprise data</span>
                                 <ChevronDown size={14} />
@@ -237,9 +213,9 @@ function ChatWelcome() {
                             <button
                                 type="button"
                                 className="prompt-tool"
-                                aria-label="Voice input"
                                 disabled
                                 title="Voice input will be added later"
+                                aria-label="Voice input"
                             >
                                 <Mic size={18} />
                             </button>
@@ -247,12 +223,15 @@ function ChatWelcome() {
                             <button
                                 type="button"
                                 className="send-button"
-                                onClick={() => sendMessage()}
+                                onClick={handleSubmit}
                                 disabled={loading || !question.trim()}
                                 aria-label="Send message"
                             >
                                 {loading ? (
-                                    <LoaderCircle size={20} className="spin" />
+                                    <LoaderCircle
+                                        size={20}
+                                        className="spin"
+                                    />
                                 ) : (
                                     <ArrowUpRight size={20} />
                                 )}
@@ -278,7 +257,7 @@ function ChatWelcome() {
                                         type="button"
                                         className={`suggestion-card ${item.color}`}
                                         key={item.title}
-                                        onClick={() => sendMessage(item.question)}
+                                        onClick={() => onSend(item.question)}
                                     >
                                         <div className="suggestion-icon">
                                             <Icon size={21} />
@@ -301,7 +280,8 @@ function ChatWelcome() {
                         <div className="welcome-footer">
                             <Sparkles size={14} />
                             <span>
-                                Powered by inbuilt.ai · Your data stays within your workspace
+                                Powered by inbuilt.ai · Your data stays within
+                                your workspace
                             </span>
                         </div>
                     </>
@@ -309,10 +289,9 @@ function ChatWelcome() {
 
                 {hasStarted && (
                     <div className="conversation-footer">
-                        Powered by inbuilt.ai · Your data stays within your workspace
+                        AI-generated responses may require verification.
                     </div>
                 )}
-
             </div>
         </section>
     );
