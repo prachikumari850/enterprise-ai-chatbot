@@ -133,6 +133,11 @@ def handle_application_documents_by_name(question: str):
         r"\battached\s+to\s+(.+?)(?:'s\s+application)?[?.!]*$",
         r"\bwhat\s+(?:documents?|files?)\s+belong\s+to\s+(.+?)'s\s+application\b",
         r"\b(?:documents?|files?)\s+(?:for|of)\s+(.+?)'s\s+application\b",
+        r"\bsubmitted\s+by\s+(.+?)[?.!]*$",
+        r"\buploaded\s+for\s+(.+?)[?.!]*$",
+        r"\b(?:documents?|files?)\s+associated\s+with\s+(.+?)[?.!]*$",
+        r"\bhas\s+(.+?)\s+submitted[?.!]*$",
+        r"\bhas\s+(.+?)\s+uploaded[?.!]*$",
     ]
 
     applicant_name = None
@@ -338,6 +343,13 @@ def handle_all_applications_question(question: str):
     if not asks_all or not asks_details:
         return None
 
+    # Let the status handler process exclusion requests.
+    if re.search(
+        r"\b(?:excluding|exclude|except|but\s+not|leaving\s+out|leave\s+out)\b",
+        normalized
+    ):
+        return None
+
     # Let existing handlers process applicant-specific requests.
     if re.search(
         r"\b(for|belonging to|submitted by)\s+[a-z]",
@@ -427,8 +439,38 @@ def handle_application_status_search(question: str):
         )
     ]
 
+    # Identify statuses that must be excluded.
+    excluded_statuses = []
+
+    exclusion_match = re.search(
+        r"\b(?:excluding|exclude|except|but\s+not|leaving\s+out|leave\s+out)\b(.+)",
+        normalized
+    )
+
+    if exclusion_match:
+        exclusion_text = exclusion_match.group(1)
+
+        excluded_statuses = [
+            status
+            for status in statuses
+            if re.search(
+                rf"\b{re.escape(status.lower())}\b",
+                exclusion_text
+            )
+        ]
+
+        matched_statuses = [
+            status
+            for status in matched_statuses
+            if status not in excluded_statuses
+        ]
+
     if asks_all_statuses:
-        matched_statuses = statuses
+        matched_statuses = [
+            status
+            for status in statuses
+            if status not in excluded_statuses
+        ]
 
     # Extract applicant name.
     applicant_name = None
@@ -456,11 +498,33 @@ def handle_application_status_search(question: str):
                 ).strip()
 
             candidate = re.sub(
+                r"\beither\s+or\b",
+                "",
+                candidate,
+                flags=re.IGNORECASE
+            ).strip()
+
+            candidate = re.sub(
                 r"\b(?:that\s+are|that\s+is|which\s+are|which\s+is)\b",
                 "",
                 candidate,
                 flags=re.IGNORECASE
             ).strip()
+
+            candidate = re.sub(
+                r"\bcurrently\b",
+                "",
+                candidate,
+                flags=re.IGNORECASE
+            ).strip()
+
+            # Remove leftover trailing conjunctions and commas.
+            candidate = re.sub(
+                r"[\s,]+(?:and|or)?[\s,]*$",
+                "",
+                candidate,
+                flags=re.IGNORECASE
+            ).strip(" ,")
 
             if candidate:
                 applicant_name = candidate
@@ -483,7 +547,11 @@ def handle_application_status_search(question: str):
         if "-" not in applicant_name:
             applicant_name = applicant_name.replace("APP", "APP-", 1)
 
-    if not matched_statuses and not applicant_name:
+    asks_all_applications = bool(
+        re.search(r"\b(all|every)\s+applications\b", normalized)
+    )
+
+    if not matched_statuses and not applicant_name and not asks_all_applications:
         unknown_status_match = re.search(
             r"\bcurrently\s+([a-z]+)\b",
             normalized
@@ -524,6 +592,11 @@ def handle_application_status_search(question: str):
                     ]:
                         continue
 
+                    if app["status"].lower() in [
+                        status.lower() for status in excluded_statuses
+                    ]:
+                        continue
+
                     matched_applications[app["application_number"]] = app
 
             if not matched_applications:
@@ -533,6 +606,50 @@ def handle_application_status_search(question: str):
 
             if asks_count and not asks_search:
                 return f"Total matching applications: {len(applications)}"
+
+            # Return a status-wise breakdown when requested.
+            asks_status_breakdown = bool(
+                re.search(
+                    r"\b(breakdown|grouped|group|by status|status-wise|status wise)\b",
+                    normalized
+                )
+            )
+
+            if asks_all_statuses or asks_status_breakdown:
+                response_parts = []
+                grand_total = 0
+
+                for status in statuses:
+                    status_applications = [
+                        app for app in applications
+                        if app["status"].lower() == status.lower()
+                    ]
+
+                    total = len(status_applications)
+                    grand_total += total
+
+                    response_parts.append(
+                        f"Total {status.lower()} applications: {total}"
+                    )
+
+                    if asks_search and status_applications:
+                        application_list = "\n".join(
+                            (
+                                f"{index}. Application Number: {app['application_number']}\n"
+                                f"   Applicant Name: {app['applicant_name']}\n"
+                                f"   Status: {app['status']}\n"
+                                f"   Description: {app.get('description') or 'N/A'}"
+                            )
+                            for index, app in enumerate(status_applications, start=1)
+                        )
+
+                        response_parts.append(application_list)
+
+                response_parts.append(
+                    f"Grand total: {grand_total} applications."
+                )
+
+                return "\n\n".join(response_parts)
 
             application_list = "\n".join(
                 (
@@ -574,6 +691,13 @@ def handle_application_status_search(question: str):
                 search=applicant_name or "",
                 status=status or ""
             )
+
+            applications = [
+                app for app in applications
+                if app["status"].lower() not in [
+                    status.lower() for status in excluded_statuses
+                ]
+            ]
 
             total = len(applications)
             grand_total += total
@@ -634,9 +758,45 @@ def handle_application_details_by_name(question: str):
     if not applicant_name:
         return None
 
-    # Do not treat application numbers as applicant names.
-    if re.search(r"\bAPP[-_]?\d+\b", applicant_name, re.IGNORECASE):
-        return None
+    # Handle application details using an application number.
+    app_match = re.search(
+        r"\b(APP[-_]?\d+|\d{4})\b",
+        applicant_name,
+        re.IGNORECASE
+    )
+
+    if app_match:
+        application_number = app_match.group(0).upper()
+
+        if application_number.isdigit():
+            application_number = f"APP-{application_number}"
+        elif application_number.startswith("APP") and "-" not in application_number:
+            application_number = application_number.replace("APP", "APP-", 1)
+
+        db = SessionLocal()
+
+        try:
+            application = get_application_by_number(
+                db=db,
+                tenant_id=1,
+                application_number=application_number
+            )
+
+            if not application:
+                return f"No application found with number {application_number}."
+
+            return (
+                "Complete Application Details\n\n"
+                f"Application Number: {application['application_number']}\n"
+                f"Applicant Name: {application['applicant_name']}\n"
+                f"Status: {application['status']}\n"
+                f"Description: {application.get('description') or 'N/A'}\n"
+                f"Created At: {application.get('created_at', 'N/A')}\n"
+                f"Updated At: {application.get('updated_at', 'N/A')}"
+            )
+
+        finally:
+            db.close()
 
     db = SessionLocal()
 
@@ -770,6 +930,32 @@ def handle_count_question(question: str):
                 )
             ]
 
+            # Detect excluded statuses.
+            excluded_statuses = []
+
+            exclusion_match = re.search(
+                r"\b(?:excluding|exclude|except|but\s+not|leaving\s+out|leave\s+out)\b(.+)",
+                normalized
+            )
+
+            if exclusion_match:
+                exclusion_text = exclusion_match.group(1)
+
+                excluded_statuses = [
+                    status
+                    for status in statuses
+                    if re.search(
+                        rf"\b{re.escape(status.lower())}\b",
+                        exclusion_text
+                    )
+                ]
+
+                matched_statuses = [
+                    status
+                    for status in matched_statuses
+                    if status not in excluded_statuses
+                ]
+
             asks_status_breakdown = bool(
                 re.search(
                     r"\b(breakdown|grouped|group|by status|status-wise|status wise)\b",
@@ -789,10 +975,7 @@ def handle_count_question(question: str):
                     )
 
                 asks_total = bool(
-                    re.search(
-                        r"\b(total|overall|all)\b",
-                        normalized
-                    )
+                    re.search(r"\b(total|overall|all)\b", normalized)
                 )
 
                 if asks_total:
@@ -801,6 +984,21 @@ def handle_count_question(question: str):
                     results.append(
                         f"{total_applications} total applications"
                     )
+
+            elif excluded_statuses:
+                total_applications = count_applications(db, 1)
+
+                excluded_count = sum(
+                    count_applications(db, 1, status)
+                    for status in excluded_statuses
+                )
+
+                remaining_count = total_applications - excluded_count
+
+                results.append(
+                    f"{remaining_count} total applications"
+                )
+
             else:
                 total_applications = count_applications(db, 1)
 
