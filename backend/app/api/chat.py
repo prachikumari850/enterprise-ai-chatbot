@@ -26,7 +26,7 @@ def handle_application_document_question(question: str):
     normalized = question.lower().strip()
 
     match = re.search(
-        r"\b(APP[-_]?\d+)\b",
+        r"\b(APP[-_]?\d+|\d{4})\b",
         question,
         re.IGNORECASE
     )
@@ -42,6 +42,11 @@ def handle_application_document_question(question: str):
         return None
 
     application_number = match.group(1).upper()
+
+    if application_number.isdigit():
+        application_number = f"APP-{application_number}"
+    elif application_number.startswith("APP") and "-" not in application_number:
+        application_number = application_number.replace("APP", "APP-", 1)
 
     db = SessionLocal()
 
@@ -68,6 +73,23 @@ def handle_application_document_question(question: str):
             if document_result else []
         )
 
+        # Return only the count when the user asks a count-only question.
+        asks_document_count = bool(
+            re.search(r"\b(how many|count|number of)\b", normalized)
+        )
+
+        asks_application_details = bool(
+            re.search(r"\b(details?|information|description|status)\b", normalized)
+        )
+
+        asks_document_list = bool(
+            re.search(r"\b(list|show|display|names?|name)\b", normalized)
+        )
+
+        if asks_document_count and not asks_application_details and not asks_document_list:
+            total = len(documents)
+            return f"{total} document{'s' if total != 1 else ''}."
+
         # Application details.
         application_details = (
             f"Application Number: {application_number}\n"
@@ -92,6 +114,263 @@ def handle_application_document_question(question: str):
             f"{application_details}\n\n"
             f"Total Documents: {len(documents)}\n"
             f"Documents:\n{document_list}"
+        )
+
+    finally:
+        db.close()
+
+
+def handle_application_documents_by_name(question: str):
+    normalized = question.lower().strip()
+
+    if not re.search(r"\b(documents?|files?)\b", normalized):
+        return None
+
+    patterns = [
+        r"\b(?:tell|show|give)\s+me\s+the\s+(?:number|count)\s+of\s+documents?\s+and\s+their\s+names\s+for\s+(.+?)(?:'s\s+application)?[?.!]*$",
+        r"\b(?:show|list|get|find)\s+(?:me\s+)?(?:all\s+)?(?:documents?|files?)\s+(?:for|of)\s+(.+?)[?.!]*$",
+        r"\bbelonging\s+to\s+(.+?)(?:'s\s+application)?[?.!]*$",
+        r"\battached\s+to\s+(.+?)(?:'s\s+application)?[?.!]*$",
+        r"\bwhat\s+(?:documents?|files?)\s+belong\s+to\s+(.+?)'s\s+application\b",
+        r"\b(?:documents?|files?)\s+(?:for|of)\s+(.+?)'s\s+application\b",
+    ]
+
+    applicant_name = None
+
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+
+        if match:
+            applicant_name = match.group(1).strip()
+            break
+
+    if not applicant_name:
+        return None
+
+    # Remove trailing punctuation and possessive wording.
+    applicant_name = re.sub(r"['’]s$", "", applicant_name).strip()
+    applicant_name = applicant_name.strip(" ?.!,")
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search=applicant_name,
+            status=""
+        )
+
+        if not applications:
+            return f"No application found for {applicant_name.title()}."
+
+        if len(applications) > 1:
+            matches = "\n".join(
+                f"- {app['application_number']} — {app['applicant_name']}"
+                for app in applications
+            )
+            return (
+                f"Found multiple applications for {applicant_name.title()}:\n"
+                f"{matches}\nPlease specify the application number."
+            )
+
+        application = applications[0]
+        application_number = application["application_number"]
+
+        result = get_application_documents(
+            db=db,
+            tenant_id=1,
+            application_number=application_number
+        )
+
+        if not result:
+            return f"No application found with number {application_number}."
+
+        documents = result.get("documents", [])
+
+        asks_document_count = bool(
+            re.search(r"\b(how many|count|number of)\b", normalized)
+        )
+
+        asks_document_list = bool(
+            re.search(r"\b(list|show|display|names?|name)\b", normalized)
+        )
+
+        if asks_document_count and not asks_document_list:
+            total = len(documents)
+            return f"{total} document{'s' if total != 1 else ''}."
+
+        if documents:
+            document_list = "\n".join(
+                f"{index}. {document['file_name']}"
+                for index, document in enumerate(documents, start=1)
+            )
+        else:
+            document_list = "No documents are available."
+
+        return (
+            f"Documents attached to {result['applicant_name']}'s application:\n"
+            f"Application Number: {application_number}\n"
+            f"Total Documents: {len(documents)}\n"
+            f"Documents:\n{document_list}"
+        )
+
+    finally:
+        db.close()
+
+
+def handle_application_details_and_documents_by_name(question: str):
+    normalized = question.lower().strip()
+
+    asks_details = bool(
+        re.search(r"\b(details?|information)\b", normalized)
+    )
+    asks_documents = bool(
+        re.search(r"\b(documents?|files?)\b", normalized)
+    )
+
+    if not asks_details or not asks_documents:
+        return None
+
+    patterns = [
+        r"\bfor\s+(.+?)[?.!]*$",
+        r"\babout\s+(.+?)[?.!]*$",
+    ]
+
+    applicant_name = None
+
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+
+        if match:
+            applicant_name = match.group(1).strip()
+            break
+
+    if not applicant_name:
+        return None
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search=applicant_name,
+            status=""
+        )
+
+        if not applications:
+            return f"No application found for {applicant_name.title()}."
+
+        if len(applications) > 1:
+            matches = "\n".join(
+                f"- {app['application_number']} — {app['applicant_name']}"
+                for app in applications
+            )
+            return (
+                f"Multiple applications found for {applicant_name.title()}:\n"
+                f"{matches}\nPlease specify an application number."
+            )
+
+        application = applications[0]
+        application_number = application["application_number"]
+
+        details = get_application_by_number(
+            db=db,
+            tenant_id=1,
+            application_number=application_number
+        )
+
+        document_result = get_application_documents(
+            db=db,
+            tenant_id=1,
+            application_number=application_number
+        )
+
+        if not details:
+            return f"No application found with number {application_number}."
+
+        documents = (
+            document_result.get("documents", [])
+            if document_result else []
+        )
+
+        document_list = (
+            "\n".join(
+                f"{index}. {document['file_name']}"
+                for index, document in enumerate(documents, start=1)
+            )
+            if documents
+            else "No documents are available."
+        )
+
+        return (
+            f"Application Details\n"
+            f"Application Number: {application_number}\n"
+            f"Applicant Name: {details['applicant_name']}\n"
+            f"Status: {details['status']}\n"
+            f"Description: {details.get('description') or 'N/A'}\n\n"
+            f"Total Documents: {len(documents)}\n"
+            f"Documents:\n{document_list}"
+        )
+
+    finally:
+        db.close()
+
+
+def handle_all_applications_question(question: str):
+    normalized = question.lower().strip()
+
+    asks_all = bool(
+        re.search(
+            r"\b(all|every)\s+applications?\b",
+            normalized
+        )
+    )
+
+    asks_details = bool(
+        re.search(
+            r"\b(details?|information|records)\b",
+            normalized
+        )
+    )
+
+    if not asks_all or not asks_details:
+        return None
+
+    # Let existing handlers process applicant-specific requests.
+    if re.search(
+        r"\b(for|belonging to|submitted by)\s+[a-z]",
+        normalized
+    ):
+        return None
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search="",
+            status=""
+        )
+
+        if not applications:
+            return "No applications found."
+
+        application_list = "\n\n".join(
+            (
+                f"{index}. Application Number: {app['application_number']}\n"
+                f"   Applicant Name: {app['applicant_name']}\n"
+                f"   Status: {app['status']}\n"
+                f"   Description: {app.get('description') or 'N/A'}"
+            )
+            for index, app in enumerate(applications, start=1)
+        )
+
+        return (
+            f"Total applications: {len(applications)}\n\n"
+            f"{application_list}"
         )
 
     finally:
@@ -130,7 +409,10 @@ def handle_application_status_search(question: str):
             r"\b(all|each|every)\s+statuses\b"
             r"|\bacross\s+all\s+statuses\b"
             r"|\b(grouped|group)\s+by\s+status\b"
-            r"|\bstatus\s+breakdown\b",
+            r"|\bstatus\s+breakdown\b"
+            r"|\bin\s+each\s+status\b"
+            r"|\bfor\s+each\s+status\b"
+            r"|\bstatus[- ]wise\s+distribution\b",
             normalized
         )
     )
@@ -152,16 +434,18 @@ def handle_application_status_search(question: str):
     applicant_name = None
 
     name_patterns = [
-        r"\bbelong(?:ing)?\s+to\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
-        r"\bsubmitted\s+by\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
-        r"\bapplications?\s+for\s+(.+?)(?:\s+across\s+all\s+statuses\b|,|\bgrouped\b|[?.!]|$)",
+        r"\bbelong(?:ing)?\s+to\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
+        r"\bsubmitted\s+by\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
+        r"\bapplications?\s+for\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
+        r"\bassociated\s+with\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
+        r"\brelated\s+to\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
     ]
 
     for pattern in name_patterns:
         name_match = re.search(pattern, normalized)
 
         if name_match:
-            candidate = name_match.group(1).strip()
+            candidate = name_match.group(1).strip().strip(" ,")
 
             # Remove status words accidentally captured in the name.
             for status in statuses:
@@ -171,13 +455,102 @@ def handle_application_status_search(question: str):
                     candidate
                 ).strip()
 
+            candidate = re.sub(
+                r"\b(?:that\s+are|that\s+is|which\s+are|which\s+is)\b",
+                "",
+                candidate,
+                flags=re.IGNORECASE
+            ).strip()
+
             if candidate:
                 applicant_name = candidate
                 break
 
-    # Do not intercept unrelated questions.
+    # Treat "all applicants" as an unrestricted applicant search.
+    if re.search(r"\b(all|every)\s+applicants\b", normalized):
+        applicant_name = None
+
+    # Filter by application number when one is provided.
+    app_number_match = re.search(
+        r"\bAPP[-_]?\d+\b",
+        normalized,
+        re.IGNORECASE
+    )
+
+    if app_number_match:
+        applicant_name = app_number_match.group(0).upper()
+
+        if "-" not in applicant_name:
+            applicant_name = applicant_name.replace("APP", "APP-", 1)
+
     if not matched_statuses and not applicant_name:
+        unknown_status_match = re.search(
+            r"\bcurrently\s+([a-z]+)\b",
+            normalized
+        )
+
+        if unknown_status_match:
+            unknown_status = unknown_status_match.group(1).title()
+            return f"No applications found with status: {unknown_status}."
+
         return None
+
+    # Handle multiple applicant names in one question.
+    if applicant_name and re.search(r"\s+(?:and|or)\s+", applicant_name):
+        applicant_names = [
+            " ".join(
+                re.sub(r"^and\s+", "", name.strip(), flags=re.IGNORECASE).split()
+            )
+            for name in re.split(r"\s*[,;]\s*|\s+(?:and|or)\s+", applicant_name)
+            if name.strip()
+        ]
+
+        db = SessionLocal()
+
+        try:
+            matched_applications = {}
+
+            for name in applicant_names:
+                applications = search_applications(
+                    db=db,
+                    tenant_id=1,
+                    search=name,
+                    status=""
+                )
+
+                for app in applications:
+                    if matched_statuses and app["status"].lower() not in [
+                        status.lower() for status in matched_statuses
+                    ]:
+                        continue
+
+                    matched_applications[app["application_number"]] = app
+
+            if not matched_applications:
+                return "No matching applications found."
+
+            applications = list(matched_applications.values())
+
+            if asks_count and not asks_search:
+                return f"Total matching applications: {len(applications)}"
+
+            application_list = "\n".join(
+                (
+                    f"{index}. Application Number: {app['application_number']}\n"
+                    f"   Applicant Name: {app['applicant_name']}\n"
+                    f"   Status: {app['status']}\n"
+                    f"   Description: {app.get('description') or 'N/A'}"
+                )
+                for index, app in enumerate(applications, start=1)
+            )
+
+            return (
+                f"Total matching applications: {len(applications)}\n\n"
+                f"{application_list}"
+            )
+
+        finally:
+            db.close()
 
     db = SessionLocal()
 
@@ -241,6 +614,68 @@ def handle_application_status_search(question: str):
         db.close()
 
 
+def handle_application_details_by_name(question: str):
+    normalized = question.lower().strip()
+
+    patterns = [
+        r"\bdetails?\s+(?:of|for)\s+(.+?)[?.!]*$",
+        r"\binformation\s+(?:of|about|for)\s+(.+?)[?.!]*$",
+    ]
+
+    applicant_name = None
+
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+
+        if match:
+            applicant_name = match.group(1).strip()
+            break
+
+    if not applicant_name:
+        return None
+
+    # Do not treat application numbers as applicant names.
+    if re.search(r"\bAPP[-_]?\d+\b", applicant_name, re.IGNORECASE):
+        return None
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search=applicant_name,
+            status=""
+        )
+
+        if not applications:
+            return f"No applications found for {applicant_name.title()}."
+
+        if len(applications) > 1:
+            return (
+                f"Found {len(applications)} applications for "
+                f"{applicant_name.title()}:\n"
+                + "\n".join(
+                    f"- {app['application_number']} — "
+                    f"{app['applicant_name']} — {app['status']}"
+                    for app in applications
+                )
+            )
+
+        app = applications[0]
+
+        return (
+            "Application Details\n\n"
+            f"Application Number: {app['application_number']}\n"
+            f"Applicant Name: {app['applicant_name']}\n"
+            f"Status: {app['status']}\n"
+            f"Description: {app.get('description') or 'N/A'}"
+        )
+
+    finally:
+        db.close()
+
+
 def handle_count_question(question: str):
     normalized = question.lower().strip()
 
@@ -268,6 +703,17 @@ def handle_count_question(question: str):
     if not asks_applications and not asks_documents:
         return None
 
+    # Detect whether the user also wants document names.
+    asks_document_list = (
+        asks_documents
+        and bool(
+            re.search(
+                r"\b(list|show|display|names?|name)\b",
+                normalized
+            )
+        )
+    )
+
     db = SessionLocal()
 
     try:
@@ -278,11 +724,34 @@ def handle_count_question(question: str):
                 select(func.count(Document.id)).where(
                     Document.tenant_id == 1
                 )
-            )
+            ) or 0
 
             results.append(
-                f"{total_documents or 0} total documents"
+                f"Total documents: {total_documents}"
             )
+
+            # Include filenames when requested.
+            if asks_document_list:
+                documents = db.scalars(
+                    select(Document.file_name)
+                    .where(Document.tenant_id == 1)
+                    .order_by(Document.id)
+                ).all()
+
+                if documents:
+                    document_list = "\n".join(
+                        f"{index}. {file_name}"
+                        for index, file_name in enumerate(
+                            documents,
+                            start=1
+                        )
+                    )
+
+                    results.append(
+                        f"Uploaded documents:\n{document_list}"
+                    )
+                else:
+                    results.append("No documents found.")
 
         if asks_applications:
             statuses = [
@@ -301,6 +770,16 @@ def handle_count_question(question: str):
                 )
             ]
 
+            asks_status_breakdown = bool(
+                re.search(
+                    r"\b(breakdown|grouped|group|by status|status-wise|status wise)\b",
+                    normalized
+                )
+            )
+
+            if asks_status_breakdown:
+                matched_statuses = statuses
+
             if matched_statuses:
                 for status in matched_statuses:
                     count = count_applications(db, 1, status)
@@ -310,7 +789,10 @@ def handle_count_question(question: str):
                     )
 
                 asks_total = bool(
-                    re.search(r"\b(total|overall|all)\b", normalized)
+                    re.search(
+                        r"\b(total|overall|all)\b",
+                        normalized
+                    )
                 )
 
                 if asks_total:
@@ -319,7 +801,6 @@ def handle_count_question(question: str):
                     results.append(
                         f"{total_applications} total applications"
                     )
-
             else:
                 total_applications = count_applications(db, 1)
 
@@ -327,7 +808,7 @@ def handle_count_question(question: str):
                     f"{total_applications} total applications"
                 )
 
-        return "There are " + " and ".join(results) + "."
+        return "There are " + "\n\n".join(results) + "."
 
     finally:
         db.close()
@@ -344,6 +825,37 @@ def chat(request: ChatRequest):
 
         if document_answer is not None:
             return ChatResponse(answer=document_answer)
+
+        # Combined application details and document retrieval.
+        combined_answer = handle_application_details_and_documents_by_name(
+            request.question
+        )
+
+        if combined_answer is not None:
+            return ChatResponse(answer=combined_answer)
+
+        name_document_answer = handle_application_documents_by_name(
+            request.question
+        )
+
+        if name_document_answer is not None:
+            return ChatResponse(answer=name_document_answer)
+
+        # 2. Application details by applicant name.
+        details_answer = handle_application_details_by_name(
+            request.question
+        )
+
+        # 3. List all applications with details.
+        all_applications_answer = handle_all_applications_question(
+            request.question
+        )
+
+        if all_applications_answer is not None:
+            return ChatResponse(answer=all_applications_answer)
+
+        if details_answer is not None:
+            return ChatResponse(answer=details_answer)
 
         # 2. Application search by status.
         search_answer = handle_application_status_search(

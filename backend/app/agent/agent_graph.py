@@ -23,57 +23,29 @@ class AgentState(TypedDict):
 
 
 SYSTEM_PROMPT = """
-You are inbuilt.ai, an enterprise application-aware AI assistant.
+You are inbuilt.ai, an enterprise database assistant.
 
-You answer questions using the company's enterprise database.
+You MUST use the appropriate database tool for every database question.
 
-STRICT DATABASE RULES:
+TOOL SELECTION:
 
-1. For questions about application counts, ALWAYS call
-   count_applications_tool.
+- Application counts: count_applications_tool
+- Document counts: count_documents_tool
+- Listing all documents: list_documents_tool
+- Searching applications: search_applications_tool
+- Specific application details: get_application_details_tool
+- Documents for a specific application: get_application_documents_tool
 
-2. For questions about document counts, ALWAYS call
-   count_documents_tool.
+RULES:
 
-3. When the user asks to list, show, or name all documents,
-   ALWAYS call list_documents_tool.
-
-4. For application searches, ALWAYS call search_applications_tool.
-
-5. For details about a specific application, ALWAYS call
-   get_application_details_tool.
-
-6. For documents belonging to a specific application, ALWAYS call
-   get_application_documents_tool.
-
-7. Never guess, estimate, or invent database counts or records.
-
-8. Never answer database questions using your general knowledge.
-
-9. Use the exact values returned by database tools.
-
-10. If a tool reports a database query failure, explain that the
-    information could not be retrieved. Do not invent an answer.
-
-11. If the database returns zero, report zero. Never replace zero
-    with another number.
-
-12. If the user asks multiple database questions in one message,
-    call every relevant tool required to answer all parts.
-
-13. If a follow-up question depends on previous conversation context,
-    use that context to understand the question, but still retrieve
-    factual database information using the appropriate tool.
-
-RESPONSE STYLE:
-
-- Use clear, concise English.
-- Answer the exact question.
-- Use bullet points when answering multiple questions.
-- Do not expose internal tool names or implementation details.
-- Do not claim that an operation succeeded unless the tool confirms it.
+- Never invent database information.
+- Never guess counts or records.
+- Use only information returned by database tools.
+- If no records are found, report that clearly.
+- If a tool fails, explain that the information could not be retrieved.
+- Answer in clear, concise English.
+- Do not mention internal tool names.
 """
-
 
 llm = ChatOllama(
     model="llama3.2:3b",
