@@ -391,6 +391,54 @@ def handle_application_document_question(question: str):
     finally:
         db.close()
 
+def handle_all_documents_question(question: str):
+    normalized = question.lower().strip()
+
+    asks_documents = bool(
+        re.search(r"\b(documents?|files?)\b", normalized)
+    )
+
+    asks_global_list = bool(
+        re.search(
+            r"\b(all|every|uploaded|available|total)\b",
+            normalized
+        )
+    )
+
+    asks_list = bool(
+        re.search(
+            r"\b(list|show|display|names?|name)\b",
+            normalized
+        )
+    )
+
+    if not (asks_documents and asks_global_list and asks_list):
+        return None
+
+    db = SessionLocal()
+
+    try:
+        documents = db.scalars(
+            select(Document.file_name)
+            .where(Document.tenant_id == 1)
+            .order_by(Document.id)
+        ).all()
+
+        if not documents:
+            return "No uploaded documents found."
+
+        document_list = "\n".join(
+            f"{index}. {file_name}"
+            for index, file_name in enumerate(documents, start=1)
+        )
+
+        return (
+            f"Total uploaded documents: {len(documents)}\n"
+            f"Uploaded documents:\n{document_list}"
+        )
+
+    finally:
+        db.close()
 
 def handle_application_documents_by_name(question: str):
     normalized = question.lower().strip()
@@ -1575,6 +1623,14 @@ def chat(request: ChatRequest):
 
         if history_answer is not None:
             return finish(history_answer)
+
+        # Handle global document listing before resolving applicant pronouns.
+        global_document_answer = handle_all_documents_question(
+            request.question
+        )
+
+        if global_document_answer is not None:
+            return finish(global_document_answer)
 
         # Resolve follow-up references using conversation history.
         resolved_question = resolve_contextual_document_question(
