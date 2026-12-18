@@ -107,33 +107,56 @@ def resolve_contextual_document_question(question: str, history):
     if not refers_to_previous_person:
         return question
 
-    application_number = None
+    # Find the most recently named applicant from USER messages only.
+    applicant_name = None
 
-    # Search previous messages, newest first.
     for message in reversed(history):
-        message_content = (
-            message["content"]
-            if isinstance(message, dict)
-            else message.content
-        )
+        if message["role"] != "user":
+            continue
 
-        application_match = re.search(
-            r"Application Number:\s*(APP[-_]?\d+)",
-            message_content,
+        previous_question = message["content"]
+
+        # Extract a two- or three-part applicant name.
+        name_match = re.search(
+            r"\b(?:for|about|of)\s+"
+            r"([a-z][a-z'-]*(?:\s+[a-z][a-z'-]*){1,2})",
+            previous_question,
             re.IGNORECASE
         )
 
-        if application_match:
-            application_number = application_match.group(1).upper()
+        if not name_match:
+            continue
 
-            if "-" not in application_number:
-                application_number = application_number.replace(
-                    "APP", "APP-", 1
-                )
+        candidate = name_match.group(1).strip(" .,?!")
 
-            break
+        # Avoid treating multiple applicants as one name.
+        if re.search(r"\b(and|or)\b", candidate, re.IGNORECASE):
+            continue
 
-    if not application_number:
+        db = SessionLocal()
+
+        try:
+            applications = search_applications(
+                db=db,
+                tenant_id=1,
+                search=candidate,
+                status=""
+            )
+
+            exact_matches = [
+                app for app in applications
+                if app["applicant_name"].strip().lower()
+                == candidate.lower()
+            ]
+
+            if len(exact_matches) == 1:
+                applicant_name = exact_matches[0]["application_number"]
+                break
+
+        finally:
+            db.close()
+
+    if not applicant_name:
         return question
 
     # Resolve document-related follow-ups.
@@ -145,19 +168,22 @@ def resolve_contextual_document_question(question: str, history):
         ):
             return (
                 f"List the documents attached to "
-                f"{application_number}."
+                f"{applicant_name}."
             )
 
         return (
             f"How many documents are attached to "
-            f"{application_number}?"
+            f"{applicant_name}?"
         )
 
-    # Resolve application-status follow-ups.
-    if re.search(r"\b(status|state)\b", normalized):
+    # Resolve status and application-number follow-ups.
+    if re.search(
+        r"\b(status|state|application number|app number)\b",
+        normalized
+    ):
         return (
             f"Show the application details for "
-            f"{application_number}."
+            f"{applicant_name}."
         )
 
     # Resolve general application-detail follow-ups.
@@ -167,10 +193,88 @@ def resolve_contextual_document_question(question: str, history):
     ):
         return (
             f"Show the application details for "
-            f"{application_number}."
+            f"{applicant_name}."
         )
 
     return question
+
+def handle_contextual_application_question(
+    question: str,
+    resolved_question: str
+):
+    normalized = question.lower().strip()
+
+    # Only handle pronoun-based follow-up questions.
+    if not re.search(
+        r"\b(he|him|his|she|her|hers|they|them|their)\b",
+        normalized
+    ):
+        return None
+
+    # Identify the resolved application number.
+    match = re.search(
+        r"\bAPP[-_]?\d+\b",
+        resolved_question,
+        re.IGNORECASE
+    )
+
+    if not match:
+        return None
+
+    application_number = match.group(0).upper()
+
+    if "-" not in application_number:
+        application_number = application_number.replace(
+            "APP", "APP-", 1
+        )
+
+    asks_status = bool(
+        re.search(r"\b(status|state)\b", normalized)
+    )
+
+    asks_application_number = bool(
+        re.search(
+            r"\b(application number|app number)\b",
+            normalized
+        )
+    )
+
+    if not asks_status and not asks_application_number:
+        return None
+
+    db = SessionLocal()
+
+    try:
+        application = get_application_by_number(
+            db=db,
+            tenant_id=1,
+            application_number=application_number
+        )
+
+        if not application:
+            return f"No application found with number {application_number}."
+
+        applicant_name = application["applicant_name"]
+        status = application["status"]
+        number = application["application_number"]
+
+        if asks_status and asks_application_number:
+            return (
+                f"{applicant_name}'s application status is {status} "
+                f"and application number is {number}."
+            )
+
+        if asks_status:
+            return (
+                f"{applicant_name}'s application status is {status}."
+            )
+
+        return (
+            f"{applicant_name}'s application number is {number}."
+        )
+
+    finally:
+        db.close()
 
 def handle_application_document_question(question: str):
     normalized = question.lower().strip()
@@ -1478,6 +1582,15 @@ def chat(request: ChatRequest):
             conversation_history,
         )
 
+        # Handle contextual status and application-number questions.
+        contextual_answer = handle_contextual_application_question(
+            request.question,
+            resolved_question
+        )
+
+        if contextual_answer is not None:
+            return finish(contextual_answer)
+
         # Prevent unresolved pronouns from triggering unrelated database searches.
         has_unresolved_pronoun = bool(
             re.search(
@@ -1516,9 +1629,9 @@ def chat(request: ChatRequest):
         if name_document_answer is not None:
             return finish(name_document_answer)
 
-        # 2. Application details by applicant name.
+        # 2. Application details by applicant name or resolved application number.
         details_answer = handle_application_details_by_name(
-            request.question
+            resolved_question
         )
 
         # 3. List all applications with details.
