@@ -45,6 +45,38 @@ RULES:
 - If a tool fails, explain that the information could not be retrieved.
 - Answer in clear, concise English.
 - Do not mention internal tool names.
+
+CONVERSATION CONTEXT:
+
+- Treat the messages in the conversation as the source of conversational context.
+- Previous user messages represent what the user asked.
+- Previous assistant messages represent what the assistant answered.
+- For questions about conversation history, inspect the actual message sequence.
+- Count only messages written by the user when retrieving user questions.
+- Never count assistant responses as user questions.
+- For "What were the last two questions I asked you?",
+  retrieve the two most recent user messages before the current message.
+- For "What were the last three questions I asked you?",
+  retrieve the three most recent user messages before the current message.
+- Return retrieved questions in chronological order, oldest first.
+- Preserve the original meaning of each question.
+- Do not summarize application details when the user asks for their previous questions.
+- Do not answer with only the most recent question when multiple questions are requested.
+- If fewer questions exist than requested, clearly state how many are available.
+- If the user asks "What was my last question?",
+  report the latest previous user question.
+- If the user asks "What did you tell me?",
+  summarize the relevant previous assistant response.
+- Do not use database tools to answer questions about what the user
+  previously asked or what the assistant previously answered.
+- Do not replace a conversation-history question with a database lookup.
+- Use previous messages to resolve references such as "that application",
+  "his documents", "her status", and "those records".
+- Always use database tools to verify database facts.
+- Never assume that information from one conversation belongs
+  to another conversation.
+- If the conversation does not provide enough context, ask
+  the user for clarification.
 """
 
 llm = ChatOllama(

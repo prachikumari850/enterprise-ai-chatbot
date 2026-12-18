@@ -1,12 +1,19 @@
 import re
 
 from fastapi import APIRouter, HTTPException
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import select, func
 
 from backend.app.agent.agent_graph import agent_graph
 from backend.app.schemas.chat import ChatRequest, ChatResponse
 from backend.app.core.database import SessionLocal
+from backend.app.models.conversation import Conversation
+from backend.app.services.conversation_service import (
+    get_conversation,
+    create_conversation,
+    save_message,
+    get_conversation_history,
+)
 from backend.app.services.application_service import (
     count_applications,
     get_application_documents,
@@ -15,12 +22,155 @@ from backend.app.services.application_service import (
 )
 from backend.app.models.document import Document
 
-
 router = APIRouter(
     prefix="/api/chat",
     tags=["Chat"]
 )
 
+def handle_previous_user_questions(question: str, history):
+    normalized = question.lower().strip()
+
+    # Detect requests for a single previous question.
+    asks_previous_one = bool(
+        re.search(
+            r"\b(previous|last|immediately previous|immediately preceding)\s+question\b"
+            r"|\bwhat\s+(?:was|is)\s+my\s+(?:previous|last)\s+question\b",
+            normalized
+        )
+    )
+
+    # Detect requests for multiple previous questions.
+    match = re.search(
+        r"\blast\s+(two|three|four|five|2|3|4|5)\s+questions?\b",
+        normalized
+    )
+
+    if asks_previous_one:
+        requested_count = 1
+
+    elif match and re.search(r"\b(i|my)\b", normalized):
+        number_words = {
+            "two": 2,
+            "three": 3,
+            "four": 4,
+            "five": 5,
+        }
+
+        requested_count = number_words.get(
+            match.group(1),
+            int(match.group(1)) if match.group(1).isdigit() else 2
+        )
+
+    else:
+        return None
+
+    user_questions = [
+        message["content"]
+        for message in history
+        if message["role"] == "user"
+    ]
+
+    recent_questions = user_questions[-requested_count:]
+
+    if not recent_questions:
+        return "You have not asked any previous questions in this conversation."
+
+    if requested_count == 1:
+        return (
+            f"Your immediately previous question was: "
+            f"{recent_questions[-1]}"
+        )
+
+    question_list = "\n".join(
+        f"{index}. {previous_question}"
+        for index, previous_question in enumerate(
+            recent_questions,
+            start=1
+        )
+    )
+
+    return (
+        f"Your last {len(recent_questions)} questions were:\n"
+        f"{question_list}"
+    )
+
+def resolve_contextual_document_question(question: str, history):
+    normalized = question.lower().strip()
+
+    refers_to_previous_person = bool(
+        re.search(
+            r"\b(he|him|his|she|her|hers|they|them|their)\b",
+            normalized
+        )
+    )
+
+    if not refers_to_previous_person:
+        return question
+
+    application_number = None
+
+    # Search previous messages, newest first.
+    for message in reversed(history):
+        message_content = (
+            message["content"]
+            if isinstance(message, dict)
+            else message.content
+        )
+
+        application_match = re.search(
+            r"Application Number:\s*(APP[-_]?\d+)",
+            message_content,
+            re.IGNORECASE
+        )
+
+        if application_match:
+            application_number = application_match.group(1).upper()
+
+            if "-" not in application_number:
+                application_number = application_number.replace(
+                    "APP", "APP-", 1
+                )
+
+            break
+
+    if not application_number:
+        return question
+
+    # Resolve document-related follow-ups.
+    if re.search(r"\b(documents?|files?)\b", normalized):
+
+        if re.search(
+            r"\b(list|show|display|names?|name)\b",
+            normalized
+        ):
+            return (
+                f"List the documents attached to "
+                f"{application_number}."
+            )
+
+        return (
+            f"How many documents are attached to "
+            f"{application_number}?"
+        )
+
+    # Resolve application-status follow-ups.
+    if re.search(r"\b(status|state)\b", normalized):
+        return (
+            f"Show the application details for "
+            f"{application_number}."
+        )
+
+    # Resolve general application-detail follow-ups.
+    if re.search(
+        r"\b(application|details?|information|description)\b",
+        normalized
+    ):
+        return (
+            f"Show the application details for "
+            f"{application_number}."
+        )
+
+    return question
 
 def handle_application_document_question(question: str):
     normalized = question.lower().strip()
@@ -90,6 +240,24 @@ def handle_application_document_question(question: str):
             total = len(documents)
             return f"{total} document{'s' if total != 1 else ''}."
 
+        
+        if asks_document_list:
+            if documents:
+                document_list = "\n".join(
+                    f"{index}. {document['file_name']}"
+                    for index, document in enumerate(documents, start=1)
+                )
+            else:
+                document_list = "No documents are available."
+
+            return (
+                f"Documents attached to {application.get('applicant_name', 'the applicant')}'s application:\n"
+                f"Application Number: {application_number}\n"
+                f"Total Documents: {len(documents)}\n"
+                f"Documents:\n{document_list}"
+            )
+
+
         # Application details.
         application_details = (
             f"Application Number: {application_number}\n"
@@ -127,6 +295,7 @@ def handle_application_documents_by_name(question: str):
         return None
 
     patterns = [
+        r"\bhow\s+many\s+documents?\s+does\s+(.+?)\s+have[?.!]*$",
         r"\b(?:tell|show|give)\s+me\s+the\s+(?:number|count)\s+of\s+documents?\s+and\s+their\s+names\s+for\s+(.+?)(?:'s\s+application)?[?.!]*$",
         r"\b(?:show|list|get|find)\s+(?:me\s+)?(?:all\s+)?(?:documents?|files?)\s+(?:for|of)\s+(.+?)[?.!]*$",
         r"\bbelonging\s+to\s+(.+?)(?:'s\s+application)?[?.!]*$",
@@ -1011,18 +1180,326 @@ def handle_count_question(question: str):
     finally:
         db.close()
 
+@router.post("/conversations/{conversation_id}")
+def create_new_conversation(conversation_id: str):
+    db = SessionLocal()
+
+    try:
+        tenant_id = 1
+
+        existing = get_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            tenant_id=tenant_id,
+        )
+
+        if existing:
+            return {
+                "id": existing.id,
+                "title": existing.title,
+                "created_at": existing.created_at,
+                "updated_at": existing.updated_at,
+            }
+
+        conversation = create_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            tenant_id=tenant_id,
+            title="New chat",
+        )
+
+        return {
+            "id": conversation.id,
+            "title": conversation.title,
+            "created_at": conversation.created_at,
+            "updated_at": conversation.updated_at,
+        }
+
+    except Exception as e:
+        db.rollback()
+        print(f"Conversation creation error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to create conversation"
+        )
+
+    finally:
+        db.close()
+
+@router.get("/conversations")
+def list_conversations():
+    db = SessionLocal()
+
+    try:
+        tenant_id = 1  # Demo tenant until authentication is implemented.
+
+        conversations = db.scalars(
+            select(Conversation)
+            .where(Conversation.tenant_id == tenant_id)
+            .order_by(Conversation.updated_at.desc())
+        ).all()
+
+        return {
+            "conversations": [
+                {
+                    "id": conversation.id,
+                    "title": conversation.title,
+                    "created_at": conversation.created_at,
+                    "updated_at": conversation.updated_at,
+                }
+                for conversation in conversations
+            ]
+        }
+
+    except Exception as e:
+        db.rollback()
+        print(f"Conversation list error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to retrieve conversations"
+        )
+
+    finally:
+        db.close()
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str):
+    db = SessionLocal()
+
+    try:
+        tenant_id = 1  # Demo tenant until authentication is implemented.
+
+        conversation = get_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            tenant_id=tenant_id,
+        )
+
+        if conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found"
+            )
+
+        db.delete(conversation)
+        db.commit()
+
+        return {
+            "message": "Conversation deleted successfully",
+            "id": conversation_id,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        db.rollback()
+        print(f"Conversation deletion error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to delete conversation"
+        )
+
+    finally:
+        db.close()
+
+
+@router.patch("/conversations/{conversation_id}")
+def rename_conversation(
+    conversation_id: str,
+    title: str,
+):
+    db = SessionLocal()
+
+    try:
+        tenant_id = 1  # Demo tenant until authentication is implemented.
+
+        conversation = get_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            tenant_id=tenant_id,
+        )
+
+        if conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found"
+            )
+
+        new_title = title.strip()
+
+        if not new_title:
+            raise HTTPException(
+                status_code=422,
+                detail="Conversation title cannot be empty"
+            )
+
+        if len(new_title) > 200:
+            raise HTTPException(
+                status_code=422,
+                detail="Conversation title cannot exceed 200 characters"
+            )
+
+        conversation.title = new_title
+        db.commit()
+        db.refresh(conversation)
+
+        return {
+            "message": "Conversation renamed successfully",
+            "id": conversation.id,
+            "title": conversation.title,
+            "updated_at": conversation.updated_at,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        db.rollback()
+        print(f"Conversation rename error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to rename conversation"
+        )
+
+    finally:
+        db.close()
+
+
+@router.get("/conversations/{conversation_id}")
+def get_conversation_details(conversation_id: str):
+    db = SessionLocal()
+
+    try:
+        tenant_id = 1  # Demo tenant until authentication is implemented.
+
+        conversation = get_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            tenant_id=tenant_id,
+        )
+
+        if conversation is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Conversation not found"
+            )
+
+        messages = get_conversation_history(
+            db=db,
+            conversation_id=conversation_id,
+            limit=1000,
+        )
+
+        return {
+            "id": conversation.id,
+            "title": conversation.title,
+            "created_at": conversation.created_at,
+            "updated_at": conversation.updated_at,
+            "messages": messages,
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        db.rollback()
+        print(f"Conversation detail error: {e}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to retrieve conversation"
+        )
+
+    finally:
+        db.close()
 
 @router.post("/", response_model=ChatResponse)
 def chat(request: ChatRequest):
+    db = SessionLocal()
 
     try:
+
+        tenant_id = 1  # Demo tenant until authentication is implemented.
+
+        conversation = get_conversation(
+            db=db,
+            conversation_id=request.conversation_id,
+            tenant_id=tenant_id,
+        )
+
+        if conversation is None:
+            conversation = create_conversation(
+                db=db,
+                conversation_id=request.conversation_id,
+                tenant_id=tenant_id,
+                title=request.question[:200],
+            )
+
+        conversation_history = get_conversation_history(
+            db=db,
+            conversation_id=request.conversation_id,
+        )
+
+        # Save the latest user message.
+        save_message(
+            db=db,
+            conversation_id=request.conversation_id,
+            role="user",
+            content=request.question,
+        )
+
+        def finish(answer):
+            save_message(
+                db=db,
+                conversation_id=request.conversation_id,
+                role="assistant",
+                content=str(answer),
+            )
+
+            return ChatResponse(answer=str(answer))
+
+        # Handle exact conversation-history retrieval.
+        history_answer = handle_previous_user_questions(
+            request.question,
+            conversation_history,
+        )
+
+        if history_answer is not None:
+            return finish(history_answer)
+
+        # Resolve follow-up references using conversation history.
+        resolved_question = resolve_contextual_document_question(
+            request.question,
+            conversation_history,
+        )
+
+        # Prevent unresolved pronouns from triggering unrelated database searches.
+        has_unresolved_pronoun = bool(
+            re.search(
+                r"\b(he|him|his|she|her|hers|they|them|their)\b",
+                request.question,
+                re.IGNORECASE
+            )
+        )
+
+        if (
+            resolved_question == request.question
+            and has_unresolved_pronoun
+        ):
+            return finish("Which applicant are you referring to?")
+
         # 1. Application-specific document retrieval.
         document_answer = handle_application_document_question(
-            request.question
+            resolved_question
         )
 
         if document_answer is not None:
-            return ChatResponse(answer=document_answer)
+            return finish(document_answer)
 
         # Combined application details and document retrieval.
         combined_answer = handle_application_details_and_documents_by_name(
@@ -1030,14 +1507,14 @@ def chat(request: ChatRequest):
         )
 
         if combined_answer is not None:
-            return ChatResponse(answer=combined_answer)
+            return finish(combined_answer)
 
         name_document_answer = handle_application_documents_by_name(
             request.question
         )
 
         if name_document_answer is not None:
-            return ChatResponse(answer=name_document_answer)
+            return finish(name_document_answer)
 
         # 2. Application details by applicant name.
         details_answer = handle_application_details_by_name(
@@ -1050,10 +1527,10 @@ def chat(request: ChatRequest):
         )
 
         if all_applications_answer is not None:
-            return ChatResponse(answer=all_applications_answer)
+            return finish(all_applications_answer)
 
         if details_answer is not None:
-            return ChatResponse(answer=details_answer)
+            return finish(details_answer)
 
         # 2. Application search by status.
         search_answer = handle_application_status_search(
@@ -1061,29 +1538,48 @@ def chat(request: ChatRequest):
         )
 
         if search_answer is not None:
-            return ChatResponse(answer=search_answer)
+            return finish(search_answer)
 
         # 3. Database count questions.
         count_answer = handle_count_question(request.question)
 
         if count_answer is not None:
-            return ChatResponse(answer=count_answer)
+            return finish(count_answer)
 
-        # 4. All other questions go through LangGraph.
+        # 4. All other questions go through LangGraph with conversation history.
+        conversation_messages = []
+
+        for message in conversation_history:
+            if message["role"] == "user":
+                conversation_messages.append(
+                    HumanMessage(content=message["content"])
+                )
+            elif message["role"] == "assistant":
+                conversation_messages.append(
+                    AIMessage(content=message["content"])
+                )
+
+        # Add the latest question.
+        conversation_messages.append(
+            HumanMessage(content=request.question)
+        )
+
         result = agent_graph.invoke({
-            "messages": [
-                HumanMessage(content=request.question)
-            ]
+            "messages": conversation_messages
         })
 
         answer = result["messages"][-1].content
 
-        return ChatResponse(answer=answer)
+        return finish(answer)
 
     except Exception as e:
+        db.rollback()
         print(f"Chat error: {e}")
 
         raise HTTPException(
             status_code=500,
             detail="Failed to generate chatbot response"
         )
+
+    finally:
+        db.close()

@@ -5,7 +5,14 @@ from sqlalchemy import pool
 
 from alembic import context
 from backend.app.core.database import Base, settings
-from backend.app.models import Tenant, User, Application, Document
+from backend.app.models import (
+    Tenant,
+    User,
+    Application,
+    Document,
+    Conversation,
+    ConversationMessage,
+)
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
 config = context.config

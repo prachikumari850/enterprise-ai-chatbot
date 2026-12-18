@@ -472,6 +472,12 @@ function App() {
     sidebarCollapsed,
   } = workspace;
 
+  const updateWorkspace = useCallback((updater) => {
+    setWorkspace((current) =>
+      typeof updater === "function" ? updater(current) : updater
+    );
+  }, []);
+
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
   }, [workspace]);
@@ -484,24 +490,161 @@ function App() {
     [conversations, activeConversationId]
   );
 
-  const updateWorkspace = useCallback((updater) => {
-    setWorkspace((current) =>
-      typeof updater === "function" ? updater(current) : updater
-    );
-  }, []);
+  useEffect(() => {
+    if (!activeConversationId) return;
 
-  const createNewChat = useCallback(() => {
+    let cancelled = false;
+
+    async function loadConversationMessages() {
+      try {
+        const response = await fetch(
+          `${API_BASE}/api/chat/conversations/${activeConversationId}`
+        );
+
+        if (!response.ok) {
+          throw new Error("Unable to load conversation messages.");
+        }
+
+        const data = await response.json();
+
+        if (cancelled) return;
+
+        const messages = (data.messages || []).map((message) => ({
+          id: crypto.randomUUID(),
+          role: message.role,
+          content: message.content,
+          createdAt: new Date().toISOString(),
+        }));
+
+        updateWorkspace((current) => ({
+          ...current,
+          conversations: current.conversations.map((chat) =>
+            chat.id === activeConversationId
+              ? {
+                ...chat,
+                title: data.title,
+                messages,
+                createdAt: data.created_at,
+                updatedAt: data.updated_at,
+              }
+              : chat
+          ),
+        }));
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Message loading error:", error);
+        }
+      }
+    }
+
+    loadConversationMessages();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeConversationId, updateWorkspace]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadConversations() {
+      try {
+        const response = await fetch(
+          `${API_BASE}/api/chat/conversations`
+        );
+
+        if (!response.ok) {
+          throw new Error("Unable to load conversations.");
+        }
+
+        const data = await response.json();
+
+        if (cancelled) return;
+
+        updateWorkspace((current) => {
+          const existingConversations = current.conversations;
+
+          const serverConversations = (
+            data.conversations || []
+          ).map((conversation) => {
+            const existing = existingConversations.find(
+              (chat) => chat.id === conversation.id
+            );
+
+            return {
+              id: conversation.id,
+              title: conversation.title,
+              createdAt: conversation.created_at,
+              updatedAt: conversation.updated_at,
+              messages: existing?.messages || [],
+            };
+          });
+
+          const activeExists = serverConversations.some(
+            (chat) => chat.id === current.activeConversationId
+          );
+
+          return {
+            ...current,
+            conversations: serverConversations,
+            activeConversationId: activeExists
+              ? current.activeConversationId
+              : serverConversations[0]?.id || null,
+          };
+        });
+      } catch (error) {
+        console.error("Conversation loading error:", error);
+      }
+    }
+
+    loadConversations();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [updateWorkspace]);
+
+  const createNewChat = useCallback(async () => {
     const conversation = createConversation();
 
-    updateWorkspace((current) => ({
-      ...current,
-      conversations: [conversation, ...current.conversations],
-      activeConversationId: conversation.id,
-      activeView: "chat",
-    }));
-
     setChatError("");
-    setIsMobileSidebarOpen(false);
+
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/chat/conversations/${conversation.id}`,
+        {
+          method: "POST",
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to create a new conversation.");
+      }
+
+      const data = await response.json();
+
+      const newConversation = {
+        ...conversation,
+        id: data.id,
+        title: data.title,
+        createdAt: data.created_at,
+        updatedAt: data.updated_at,
+      };
+
+      updateWorkspace((current) => ({
+        ...current,
+        conversations: [
+          newConversation,
+          ...current.conversations,
+        ],
+        activeConversationId: newConversation.id,
+        activeView: "chat",
+      }));
+
+      setIsMobileSidebarOpen(false);
+    } catch (error) {
+      setChatError(error.message || "Unable to create a new chat.");
+    }
   }, [updateWorkspace]);
 
   useEffect(() => {
@@ -542,44 +685,109 @@ function App() {
     setIsMobileSidebarOpen(false);
   };
 
-  const renameConversation = (id, title) => {
+
+  const renameConversation = async (id, title) => {
     const nextTitle = title.trim();
 
     if (!nextTitle) return;
 
-    updateWorkspace((current) => ({
-      ...current,
-      conversations: current.conversations.map((chat) =>
-        chat.id === id
-          ? {
-            ...chat,
-            title: nextTitle,
-            updatedAt: new Date().toISOString(),
-          }
-          : chat
-      ),
-    }));
-  };
+    if (nextTitle.length > 200) {
+      setChatError("Conversation title cannot exceed 200 characters.");
+      return;
+    }
 
-  const deleteConversation = (id) => {
-    updateWorkspace((current) => {
-      const remaining = current.conversations.filter(
-        (chat) => chat.id !== id
+    setChatError("");
+
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/chat/conversations/${id}?title=${encodeURIComponent(nextTitle)}`,
+        {
+          method: "PATCH",
+        }
       );
 
-      const wasActive = current.activeConversationId === id;
+      if (!response.ok) {
+        let detail = "Unable to rename conversation.";
 
-      const nextActive = wasActive
-        ? remaining[0]?.id ?? null
-        : current.activeConversationId;
+        try {
+          const data = await response.json();
+          detail = data.detail || detail;
+        } catch {
+          // Response was not JSON.
+        }
 
-      return {
+        throw new Error(detail);
+      }
+
+      const data = await response.json();
+
+      updateWorkspace((current) => ({
         ...current,
-        conversations: remaining,
-        activeConversationId: nextActive,
-        activeView: wasActive ? "chat" : current.activeView,
-      };
-    });
+        conversations: current.conversations.map((chat) =>
+          chat.id === id
+            ? {
+              ...chat,
+              title: data.title,
+              updatedAt: data.updated_at,
+            }
+            : chat
+        ),
+      }));
+    } catch (error) {
+      setChatError(
+        error.message || "Unable to rename conversation."
+      );
+    }
+  };
+
+
+  const deleteConversation = async (id) => {
+    setChatError("");
+
+    try {
+      const response = await fetch(
+        `${API_BASE}/api/chat/conversations/${id}`,
+        {
+          method: "DELETE",
+        }
+      );
+
+      if (!response.ok) {
+        let detail = "Unable to delete conversation.";
+
+        try {
+          const data = await response.json();
+          detail = data.detail || detail;
+        } catch {
+          // Response was not JSON.
+        }
+
+        throw new Error(detail);
+      }
+
+      updateWorkspace((current) => {
+        const remaining = current.conversations.filter(
+          (chat) => chat.id !== id
+        );
+
+        const wasActive = current.activeConversationId === id;
+
+        const nextActive = wasActive
+          ? remaining[0]?.id ?? null
+          : current.activeConversationId;
+
+        return {
+          ...current,
+          conversations: remaining,
+          activeConversationId: nextActive,
+          activeView: wasActive ? "chat" : current.activeView,
+        };
+      });
+    } catch (error) {
+      setChatError(
+        error.message || "Unable to delete conversation."
+      );
+    }
   };
 
   const toggleSidebar = () =>
@@ -646,7 +854,22 @@ function App() {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({
+          conversation_id: conversationId,
+          question,
+          history: (() => {
+            const conversation = conversations.find(
+              (chat) => chat.id === conversationId
+            );
+
+            return (conversation?.messages || [])
+              .slice(-20)
+              .map((message) => ({
+                role: message.role,
+                content: message.content,
+              }));
+          })(),
+        }),
       });
 
       if (!response.ok) {
