@@ -720,6 +720,9 @@ def handle_applicant_name_contains_question(question: str):
         r"\bapplicants?\s+containing\s+"
         r"([a-z'-]+)\s+in\s+their\s+names?\b",
 
+        r"\bapplications?\s+containing\s+"
+        r"([a-z'-]+)\s+in\s+their\s+applicant\s+names?\b",
+
         r"\bapplicants?\s+with\s+names?\s+"
         r"(?:containing|including)\s+['\"]?([a-z'-]+)",
     ]
@@ -847,6 +850,28 @@ def handle_application_status_search(question: str):
             if status not in excluded_statuses
         ]
 
+    # Detect "neither X nor Y" exclusion requests.
+    neither_nor_match = re.search(
+        r"\bneither\b(.+?)\bnor\b(.+?)(?:[?.!]|$)",
+        normalized
+    )
+
+    if neither_nor_match:
+        excluded_statuses = [
+            status
+            for status in statuses
+            if re.search(
+                rf"\b{re.escape(status.lower())}\b",
+                normalized
+            )
+        ]
+
+        matched_statuses = [
+            status
+            for status in matched_statuses
+            if status not in excluded_statuses
+        ]
+
     if asks_all_statuses:
         matched_statuses = [
             status
@@ -934,7 +959,12 @@ def handle_application_status_search(question: str):
         re.search(r"\b(all|every)\s+applications\b", normalized)
     )
 
-    if not matched_statuses and not applicant_name and not asks_all_applications:
+    if (
+        not matched_statuses
+        and not excluded_statuses
+        and not applicant_name
+        and not asks_all_applications
+    ):
         unknown_status_match = re.search(
             r"\bcurrently\s+([a-z]+)\b",
             normalized
@@ -1694,6 +1724,14 @@ def chat(request: ChatRequest):
         if global_document_answer is not None:
             return finish(global_document_answer)
 
+        # Handle applicant-name substring searches before pronoun detection.
+        substring_answer = handle_applicant_name_contains_question(
+            request.question
+        )
+
+        if substring_answer is not None:
+            return finish(substring_answer)
+
         # Resolve follow-up references using conversation history.
         resolved_question = resolve_contextual_document_question(
             request.question,
@@ -1763,14 +1801,6 @@ def chat(request: ChatRequest):
 
         if details_answer is not None:
             return finish(details_answer)
-
-        # Handle applicant-name substring searches.
-        substring_answer = handle_applicant_name_contains_question(
-            request.question
-        )
-
-        if substring_answer is not None:
-            return finish(substring_answer)
 
         # 2. Application search by status.
         search_answer = handle_application_status_search(
