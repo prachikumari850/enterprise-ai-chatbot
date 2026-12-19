@@ -743,6 +743,7 @@ def handle_application_status_search(question: str):
             r"|\bacross\s+all\s+statuses\b"
             r"|\b(grouped|group)\s+by\s+status\b"
             r"|\bstatus\s+breakdown\b"
+            r"|\bstatus[- ]wise\s+breakdown\b"
             r"|\bin\s+each\s+status\b"
             r"|\bfor\s+each\s+status\b"
             r"|\bstatus[- ]wise\s+distribution\b",
