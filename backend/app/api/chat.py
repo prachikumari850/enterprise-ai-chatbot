@@ -99,7 +99,8 @@ def resolve_contextual_document_question(question: str, history):
 
     refers_to_previous_person = bool(
         re.search(
-            r"\b(he|him|his|she|her|hers|they|them|their)\b",
+            r"\b(he|him|his|she|her|hers|they|them)\b"
+            r"|\btheir\b(?!\s+names?\b)",
             normalized
         )
     )
@@ -709,6 +710,65 @@ def handle_all_applications_question(question: str):
     finally:
         db.close()
 
+def handle_applicant_name_contains_question(question: str):
+    normalized = question.lower().strip()
+
+    patterns = [
+        r"\bapplicants?\s+(?:whose\s+)?names?\s+"
+        r"(?:contain|contains|include|includes)\s+['\"]?([a-z'-]+)",
+
+        r"\bapplicants?\s+containing\s+"
+        r"([a-z'-]+)\s+in\s+their\s+names?\b",
+
+        r"\bapplicants?\s+with\s+names?\s+"
+        r"(?:containing|including)\s+['\"]?([a-z'-]+)",
+    ]
+
+    search_term = None
+
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+
+        if match:
+            search_term = match.group(1).strip(" '\".,?!")
+            break
+
+    if not search_term:
+        return None
+
+    db = SessionLocal()
+
+    try:
+        applications = search_applications(
+            db=db,
+            tenant_id=1,
+            search=search_term,
+            status=""
+        )
+
+        if not applications:
+            return (
+                f"No applications found for applicants "
+                f"whose names contain '{search_term}'."
+            )
+
+        application_list = "\n".join(
+            (
+                f"{index}. Application Number: {app['application_number']}\n"
+                f"   Applicant Name: {app['applicant_name']}\n"
+                f"   Status: {app['status']}\n"
+                f"   Description: {app.get('description') or 'N/A'}"
+            )
+            for index, app in enumerate(applications, start=1)
+        )
+
+        return (
+            f"Total matching applications: {len(applications)}\n"
+            f"{application_list}"
+        )
+
+    finally:
+        db.close()
 
 def handle_application_status_search(question: str):
     normalized = question.lower().strip()
@@ -798,6 +858,7 @@ def handle_application_status_search(question: str):
     applicant_name = None
 
     name_patterns = [
+        r"\bapplicants?\s+(?:whose\s+)?names?\s+(?:contain|contains|include|includes)\s+['\"]?([a-z'-]+)['\"]?",
         r"\bbelong(?:ing)?\s+to\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
         r"\bsubmitted\s+by\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
         r"\bapplications?\s+for\s+(.+?)(?:\s+across\s+all\s+statuses\b|\s+grouped\b|[?.!]|$)",
@@ -1651,7 +1712,8 @@ def chat(request: ChatRequest):
         # Prevent unresolved pronouns from triggering unrelated database searches.
         has_unresolved_pronoun = bool(
             re.search(
-                r"\b(he|him|his|she|her|hers|they|them|their)\b",
+                r"\b(he|him|his|she|her|hers|they|them)\b"
+                r"|\btheir\b(?!\s+names?\b)",
                 request.question,
                 re.IGNORECASE
             )
@@ -1701,6 +1763,14 @@ def chat(request: ChatRequest):
 
         if details_answer is not None:
             return finish(details_answer)
+
+        # Handle applicant-name substring searches.
+        substring_answer = handle_applicant_name_contains_question(
+            request.question
+        )
+
+        if substring_answer is not None:
+            return finish(substring_answer)
 
         # 2. Application search by status.
         search_answer = handle_application_status_search(
